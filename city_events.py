@@ -1,30 +1,40 @@
 #!/usr/bin/env python3
-"""Daily Astana events guide for the existing Telegram bot.
+"""Daily Astana events guide for the Telegram bot.
 
-The guide contains an all-day weather forecast and upcoming theatre, cinema,
-conference/IT and other cultural events. It only shows source text and links
-when a listing provides them; it does not invent descriptions or ticket status.
+Builds a structured all-day Astana guide with:
+- Open-Meteo weather forecast (morning, day, evening, night);
+- Theatre performances from Teatr.kz and Astana.kz (with dates, venues, direct links);
+- Cinema listings from Kinoafisha and Astana.kz (with genres, years, ratings, showtimes);
+- IT & conference events from Astana Hub's public timeline JSON API;
+- Exhibitions, concerts, and city events from Astana.kz and Sxodim.com.
+
+Only uses facts extracted directly from public sources and never invents descriptions.
 """
 from __future__ import annotations
 
 import html
 import json
+import logging
 import os
 import re
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Almaty")
-UA = "AstanaEventsGuide/2.0 (+https://github.com/sayupov/astana-evening-events)"
+LOG = logging.getLogger("city_events")
+UA = "Mozilla/5.0 (compatible; AstanaEventsGuide/3.0; +https://github.com/sayupov/astana-evening-events)"
+
 THEATRE_URL = "https://teatr.kz/ru/astana"
 CINEMA_URL = "https://kz.kinoafisha.info/astana/movies/"
-HUB_URL = "https://astanahub.com/ru/event/calendar/"
-CONFERENCE_URL = "https://expomap.ru/conference/city/astana/"
+ASTANA_HUB_ASTANA_API = "https://astanahub.com/api/event/timeline/?period=upcoming&page_size=30&city=Astana"
+ASTANA_HUB_ALL_API = "https://astanahub.com/api/event/timeline/?period=upcoming&page_size=30"
 CITY_EVENTS_URL = "https://astana.kz/ru/events/"
-TICKETON_URL = "https://ticketon.kz/astana"
+SXODIM_URL = "https://sxodim.com/astana/afisha"
 
 WEATHER_CODES = {
     0: "ясно", 1: "преимущественно ясно", 2: "переменная облачность",
@@ -34,14 +44,42 @@ WEATHER_CODES = {
     80: "ливень", 81: "ливень", 82: "сильный ливень", 95: "гроза",
 }
 
+RU_MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+    "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+    "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
 
-def fetch(url: str, timeout: int = 25) -> str:
-    request = urllib.request.Request(
-        url, headers={"User-Agent": UA, "Accept-Language": "ru-KZ,ru;q=0.9"}
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        return response.read(2_000_000).decode(charset, errors="replace")
+OTHER_KZ_REGIONS = re.compile(
+    r"\b(шымкент|алматы|область абай|мангистауск|атырау|актау|актобе|семей|тараз|усть-каменогорск|"
+    r"өскемен|оскемен|павлодар|караганд|костанай|кызылорд|петропавловск|туркестан|уральск|орал|"
+    r"кокшетау|талдыкорган|жезказган)\b",
+    re.I,
+)
+
+
+def fetch(url: str, *, timeout: int = 20, attempts: int = 3, accept: str | None = None) -> str:
+    """Fetch a public URL over HTTPS with basic retry for transient errors."""
+    headers = {"User-Agent": UA, "Accept-Language": "ru-KZ,ru;q=0.9,en;q=0.7"}
+    if accept:
+        headers["Accept"] = accept
+    last_exc: Exception = RuntimeError("fetch failed")
+    for attempt in range(attempts):
+        try:
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                charset = response.headers.get_content_charset() or "utf-8"
+                return response.read(2_500_000).decode(charset, errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == attempts - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt == attempts - 1:
+                raise
+        time.sleep(2 * (attempt + 1))
+    raise last_exc
 
 
 def plain(value: str) -> str:
@@ -51,136 +89,374 @@ def plain(value: str) -> str:
 
 def cut(value: str, limit: int = 160) -> str:
     value = plain(value)
-    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
+    return value if len(value) <= limit else value[: limit - 1].rstrip(" ,;:-") + "…"
 
 
-def theatre_items(page: str) -> list[dict]:
-    text = plain(page)
-    pattern = re.compile(
-        r"(?P<time>\d{1,2}:\d{2})\s+(?P<title>.{2,130}?)\s+\d{1,2}\+\s+"
-        r"(?P<place>.{2,150}?)(?=\s+·\s+|\s+Билеты|$)"
-    )
-    today_start, tomorrow_start = text.find("Сегодня ·"), text.find("Завтра ·")
-    now_time = datetime.now(TZ).time()
+def format_day_label(target_day: date, today: date) -> str:
+    if target_day == today:
+        return "сегодня"
+    if target_day == today + timedelta(days=1):
+        return "завтра"
+    return target_day.strftime("%d.%m")
+
+
+def _norm_title_key(title: str) -> str:
+    # Strip trailing parenthetical venue tags like "Турандот (Astana Opera)" to collapse duplicates.
+    cleaned = re.sub(r"\s*\([^)]{2,50}\)\s*$", "", title).strip()
+    return re.sub(r"[\W_]+", "", cleaned.casefold())
+
+
+def theatre_items(page: str, now: datetime | None = None) -> list[dict]:
+    """Parse structured day-grouped show cards from teatr.kz/ru/astana."""
+    now = now or datetime.now(TZ)
+    today = now.date()
+    day_headers = list(re.finditer(r'<h2[^>]+id="day-(\d{4}-\d{2}-\d{2})"[^>]*>', page))
+    if not day_headers:
+        return []
+
     result, seen = [], set()
-    for match in pattern.finditer(text):
-        is_today = today_start >= 0 and match.start() >= today_start and (
-            tomorrow_start < 0 or match.start() < tomorrow_start
-        )
-        hour, minute = map(int, match.group("time").split(":"))
-        if is_today and (hour, minute) <= (now_time.hour, now_time.minute):
+    for idx, header in enumerate(day_headers):
+        try:
+            event_day = date.fromisoformat(header.group(1))
+        except ValueError:
             continue
-        title = match.group("title").strip(" -–:.")
-        if not 3 <= len(title) <= 130 or title.casefold() in seen:
+        if event_day < today:
             continue
-        seen.add(title.casefold())
-        result.append({
-            "title": title, "when": match.group("time"), "place": match.group("place").strip(),
-            "about": "Спектакль. Подробности и состав смотрите в афише.",
-            "url": THEATRE_URL,
-        })
+        start_pos = header.end()
+        end_pos = day_headers[idx + 1].start() if idx + 1 < len(day_headers) else len(page)
+        chunk = page[start_pos:end_pos]
+
+        for article_m in re.finditer(r"<article\b[^>]*>(.*?)</article>", chunk, re.S):
+            art = article_m.group(1)
+            time_m = re.search(r"<time[^>]*>\s*(\d{1,2}:\d{2})\s*</time>", art)
+            link_m = re.search(r"<h3[^>]*>.*?<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>", art, re.S)
+            if not time_m or not link_m:
+                continue
+            hh, mm = map(int, time_m.group(1).split(":"))
+            event_dt = datetime(event_day.year, event_day.month, event_day.day, hh, mm, tzinfo=TZ)
+            if event_day == today and event_dt <= now:
+                continue
+
+            href = urllib.parse.urljoin("https://teatr.kz", html.unescape(link_m.group(1)))
+            title = plain(link_m.group(2))
+            if not title:
+                continue
+
+            age_m = re.search(r"<h3[^>]*>.*?<span[^>]*>\s*(\d{1,2}\+)\s*</span>", art, re.S)
+            age = age_m.group(1) if age_m else ""
+
+            p_m = re.search(r"<p[^>]*>(.*?)</p>", art, re.S)
+            meta_parts = [part.strip() for part in plain(p_m.group(1)).split("·") if part.strip()] if p_m else []
+            place = meta_parts[0] if meta_parts else "театр Астаны"
+            extra = [part for part in meta_parts[1:] if part]
+            if age:
+                extra.append(age)
+
+            dedup_key = (_norm_title_key(title), event_day.isoformat(), time_m.group(1), place.casefold())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            result.append({
+                "title": title,
+                "when": f"{format_day_label(event_day, today)}, {time_m.group(1)}",
+                "place": place,
+                "about": " · ".join(extra) if extra else "Спектакль (подробности на странице афиши).",
+                "url": href,
+                "sort_dt": event_dt,
+            })
+
+    result.sort(key=lambda item: item["sort_dt"])
     return result
 
 
 def cinema_items(page: str) -> list[dict]:
-    prefix = re.escape('"url":"https:\\/\\/www.kinoafisha.info\\/movies\\/')
-    pattern = re.compile(prefix + r'(\d+)\\/","name":"([^"]+)"')
+    """Parse movie cards (title, genre, year/country, rating, direct Astana URL) from Kinoafisha."""
+    body = page.split("</head>", 1)[-1]
+    blocks = re.split(r'(?=<div[^>]+class="[^"]*movieList_item\b)', body)
     result, seen = [], set()
-    for movie_id, title in pattern.findall(page):
-        title = html.unescape(title).strip()
-        if not title or title.casefold() in seen:
+    for block_html in blocks[1:]:
+        title_m = re.search(
+            r'<a[^>]+class="[^"]*movieItem_title[^"]*"[^>]+href="https?://[^/]+/movies/(\d+)/?"[^>]*>(.*?)</a>',
+            block_html,
+            re.S,
+        )
+        if not title_m:
             continue
-        seen.add(title.casefold())
-        result.append({
-            "title": title, "when": "ближайшие сеансы", "place": "кинотеатры Астаны",
-            "about": "Кино. Жанр, возрастной рейтинг и расписание смотрите по ссылке.",
-            "url": f"https://kz.kinoafisha.info/astana/movies/{movie_id}/",
-        })
-    return result
+        movie_id, raw_title = title_m.group(1), title_m.group(2)
+        title = plain(raw_title)
+        key = title.casefold()
+        if not title or key in seen:
+            continue
+        seen.add(key)
 
+        genres_m = re.search(r'<span[^>]+class="[^"]*movieItem_genres[^"]*"[^>]*>(.*?)</span>', block_html, re.S)
+        year_m = re.search(r'<span[^>]+class="[^"]*movieItem_year[^"]*"[^>]*>(.*?)</span>', block_html, re.S)
+        mark_m = re.search(r'<span[^>]+class="[^"]*mark_num[^"]*"[^>]*>(.*?)</span>', block_html, re.S)
 
-def jsonld_events(page: str, source_url: str) -> list[dict]:
-    """Extract public Event schema cards without guessing unavailable fields."""
-    scripts = re.findall(
-        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-        page, flags=re.IGNORECASE | re.DOTALL,
-    )
-    result, seen = [], set()
-
-    def nodes(value):
-        if isinstance(value, list):
-            for entry in value:
-                yield from nodes(entry)
-        elif isinstance(value, dict):
-            if "@graph" in value:
-                yield from nodes(value["@graph"])
-            else:
-                yield value
-
-    for script in scripts:
+        genres = plain(genres_m.group(1)) if genres_m else ""
+        year_country = plain(year_m.group(1)) if year_m else ""
+        rating = plain(mark_m.group(1)) if mark_m else ""
         try:
-            payload = json.loads(html.unescape(script).strip())
-        except json.JSONDecodeError:
-            continue
-        for event in nodes(payload):
-            event_type = event.get("@type", "")
-            if isinstance(event_type, list):
-                is_event = "Event" in event_type
-            else:
-                is_event = "Event" in event_type
-            title = plain(str(event.get("name", "")))
-            if not is_event or not title or title.casefold() in seen:
-                continue
-            seen.add(title.casefold())
-            start = plain(str(event.get("startDate", "")))
-            location = event.get("location", {})
-            if isinstance(location, dict):
-                place = plain(str(location.get("name", "")))
-            else:
-                place = plain(str(location))
-            result.append({
-                "title": title, "when": event_time(start), "place": place or "площадка уточняется",
-                "about": cut(str(event.get("description", ""))) or "Краткое описание не указано в афише.",
-                "url": event.get("url") or source_url,
-            })
-    return result
+            rating_val = float(rating.replace(",", "."))
+        except ValueError:
+            rating_val = 0.0
 
+        meta = [part for part in (genres, year_country) if part]
+        if rating_val > 0:
+            meta.append(f"рейтинг {rating_val:.1f}")
 
-def conference_items(page: str) -> list[dict]:
-    """Read public conference cards from Expomap's Astana calendar."""
-    text = plain(page)
-    pattern = re.compile(
-        r"(?P<date>\d{2}\.\d{2}\.\d{2}\s*[—-]\s*\d{2}\.\d{2}\.\d{2})\s+"
-        r"Казахстан,\s*Астана\s+(?P<title>.{3,180}?)(?:\s+#|\s+Подробнее|$)"
-    )
-    result, seen = [], set()
-    for match in pattern.finditer(text):
-        title = match.group("title").strip(" .")
-        if title.casefold() in seen:
-            continue
-        seen.add(title.casefold())
-        tail = text[match.end():match.end() + 260]
-        about = re.split(r"\s+#|\s+Подробнее", tail)[0].strip()
         result.append({
             "title": title,
-            "when": match.group("date"),
-            "place": "Астана",
-            "about": cut(about) or "Конференция. Подробности и регистрация по ссылке.",
-            "url": CONFERENCE_URL,
+            "when": "в прокате",
+            "place": "кинотеатры Астаны",
+            "about": " · ".join(meta) if meta else "Фильм в прокате (сеансы по ссылке).",
+            "url": f"https://kz.kinoafisha.info/astana/movies/{movie_id}/",
+            "rating": rating_val,
+        })
+
+    # Prefer movies with an actual rating first while preserving listing order within ties.
+    result.sort(key=lambda item: (item["rating"] > 0, item["rating"]), reverse=True)
+    return result
+
+
+def parse_astanakz_events(page: str, now: datetime | None = None) -> dict[str, list[dict]]:
+    """Parse structured event cards from astana.kz/ru/events/ grouped by section."""
+    now = now or datetime.now(TZ)
+    today = now.date()
+    grouped: dict[str, list[dict]] = {"ТЕАТР": [], "КИНО": [], "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": []}
+    seen: set[str] = set()
+
+    for m in re.finditer(r'<a[^>]+href="(/ru/events/[0-9a-f-]{36})"[^>]*>(.*?)</a>', page, re.S):
+        href, inner = m.group(1), m.group(2)
+        h3_m = re.search(r"<h3[^>]*>(.*?)</h3>", inner, re.S)
+        if not h3_m:
+            continue
+        title = plain(h3_m.group(1))
+        if not title or href in seen:
+            continue
+        seen.add(href)
+
+        h5_m = re.search(r"<h5[^>]*>(.*?)</h5>", inner, re.S)
+        p_m = re.search(r"<p[^>]*>(.*?)</p>", inner, re.S)
+        category = plain(h5_m.group(1)) if h5_m else ""
+        meta = plain(p_m.group(1)) if p_m else ""
+
+        when_raw, place = meta, "Астана"
+        if "•" in meta:
+            when_raw, place = [part.strip() for part in meta.split("•", 1)]
+        elif "·" in meta:
+            when_raw, place = [part.strip() for part in meta.split("·", 1)]
+
+        event_dt = _parse_ru_date_time(when_raw, today)
+        if event_dt is not None:
+            if event_dt.date() < today:
+                continue
+            if event_dt.date() == today and event_dt <= now:
+                continue
+            when_label = f"{format_day_label(event_dt.date(), today)}, {event_dt:%H:%M}"
+        else:
+            when_label = when_raw or "дату уточните по ссылке"
+
+        url = f"https://astana.kz{href}"
+        cat_low = category.casefold()
+        if "театр" in cat_low:
+            section = "ТЕАТР"
+            about = "Спектакль из городской афиши Astana.kz."
+        elif "кино" in cat_low:
+            section = "КИНО"
+            about = "Киносеанс из афиши Astana.kz."
+        else:
+            section = "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"
+            about = f"Категория: {category}." if category else "Городское событие из афиши Astana.kz."
+
+        # Prioritize exhibitions, concerts, and standup over generic kids/tour promos.
+        priority = 0
+        if any(k in cat_low for k in ("музе", "выстав", "концерт", "юмор", "фестив")):
+            priority = 2
+        elif category and "детям" not in cat_low:
+            priority = 1
+
+        grouped[section].append({
+            "title": title,
+            "when": when_label,
+            "place": place or "Астана",
+            "about": about,
+            "url": url,
+            "sort_dt": event_dt or datetime(today.year + 1, 1, 1, tzinfo=TZ),
+            "priority": priority,
+        })
+
+    for section, rows in grouped.items():
+        if section == "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ":
+            rows.sort(key=lambda item: (item["sort_dt"].date(), -item["priority"], item["sort_dt"]))
+        else:
+            rows.sort(key=lambda item: item["sort_dt"])
+    return grouped
+
+
+def _parse_ru_date_time(value: str, today: date) -> datetime | None:
+    m = re.search(r"(\d{1,2})\s+([а-яё]+)(?:\s+(\d{1,2}):(\d{2}))?", value.casefold())
+    if not m:
+        return None
+    day = int(m.group(1))
+    month = RU_MONTHS.get(m.group(2))
+    if not month:
+        return None
+    hour = int(m.group(3)) if m.group(3) else 19
+    minute = int(m.group(4)) if m.group(4) else 0
+    year = today.year
+    # Handle December -> January rollover cleanly.
+    if month < today.month and (today.month - month) >= 6:
+        year += 1
+    try:
+        return datetime(year, month, day, hour, minute, tzinfo=TZ)
+    except ValueError:
+        return None
+
+
+def sxodim_items(page: str) -> list[dict]:
+    """Parse city event cards from sxodim.com/astana/afisha as a reliable complement."""
+    blocks = re.split(r'(?=<div\s+class="impression-card(?:\s|"))', page)
+    result, seen = [], set()
+    skip_categories = {"театр", "кино"}
+    for card in blocks[1:]:
+        cat_m = re.search(r'data-category="([^"]*)"', card)
+        title_m = re.search(r'data-title="([^"]*)"', card)
+        link_m = re.search(r'href="(https://sxodim\.com/astana/event/[^"]+)"', card)
+        info_m = re.search(r'class="impression-card-info"[^>]*>(.*?)</div>', card, re.S)
+        if not title_m or not link_m:
+            continue
+        category = plain(cat_m.group(1)) if cat_m else ""
+        if category.casefold() in skip_categories:
+            continue
+        title = plain(title_m.group(1))
+        key = _norm_title_key(title)
+        if not title or key in seen:
+            continue
+        seen.add(key)
+
+        info = plain(info_m.group(1)) if info_m else ""
+        result.append({
+            "title": title,
+            "when": "ближайшие даты",
+            "place": cut(info, 90) or "Астана",
+            "about": f"Категория: {category}. Подробности и билеты на Sxodim." if category else "Событие в Астане (Sxodim).",
+            "url": html.unescape(link_m.group(1)),
         })
     return result
 
 
-def event_time(value: str) -> str:
+def _localize(value) -> str:
+    if isinstance(value, dict):
+        return str(value.get("ru") or value.get("en") or value.get("kk") or "")
+    return str(value or "")
+
+
+def astanahub_events(payload: str, now: datetime | None = None, *, astana_only: bool = True) -> list[dict]:
+    """Parse upcoming IT/conference events from Astana Hub's public timeline JSON API."""
+    now = now or datetime.now(TZ)
+    today = now.date()
+    data = json.loads(payload)
+    result, seen = [], set()
+
+    for ev in data.get("results", []):
+        title = plain(_localize(ev.get("title")))
+        if not title:
+            continue
+        slug = str(ev.get("slug") or "")
+        url = str(ev.get("absolute_url") or (f"https://astanahub.com/ru/event/{slug}/" if slug else ""))
+        if not url:
+            continue
+
+        start_dt = _parse_iso_dt(ev.get("datetime_start"))
+        end_dt = _parse_iso_dt(ev.get("datetime_end"))
+        if end_dt and end_dt < now:
+            continue
+        if not end_dt and start_dt and start_dt < now - timedelta(hours=3):
+            continue
+
+        city = str(ev.get("city") or "")
+        event_format = str(ev.get("event_format") or "").casefold()
+        is_online = event_format == "online"
+        if astana_only and city and city.casefold() != "astana" and not is_online:
+            continue
+
+        dedup_key = _norm_title_key(title)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        if start_dt and start_dt >= now - timedelta(hours=2):
+            day_label = format_day_label(start_dt.date(), today)
+            when = day_label if (start_dt.hour == 0 and start_dt.minute == 0) else f"{day_label}, {start_dt:%H:%M}"
+            sort_key_dt = start_dt
+            is_ongoing = False
+        elif end_dt:
+            when = f"идёт до {end_dt:%d.%m}"
+            sort_key_dt = end_dt
+            is_ongoing = True
+        else:
+            when = "дату уточните по ссылке"
+            sort_key_dt = now + timedelta(days=30)
+            is_ongoing = True
+
+        address = plain(str(ev.get("address") or ev.get("event_location") or ""))
+        if is_online:
+            place = "Онлайн · Astana Hub"
+        elif address:
+            place = cut(address, 90)
+        elif city:
+            place = f"{city} · Astana Hub"
+        else:
+            place = "Astana Hub"
+
+        desc = cut(_localize(ev.get("content")), 150) or "IT-событие Astana Hub. Программа и регистрация по ссылке."
+
+        # Prefer offline/hybrid Astana events and real upcoming events over regional online cohorts.
+        mentions_other_region = bool(OTHER_KZ_REGIONS.search(title))
+        is_astana_in_person = (city.casefold() == "astana" and not is_online)
+        rank = (
+            0 if is_astana_in_person and not is_ongoing else
+            1 if not mentions_other_region and not is_ongoing else
+            2 if is_astana_in_person else
+            3 if not mentions_other_region else
+            4
+        )
+
+        result.append({
+            "title": title,
+            "when": when,
+            "place": place,
+            "about": desc,
+            "url": url,
+            "rank": rank,
+            "sort_dt": sort_key_dt,
+        })
+
+    result.sort(key=lambda item: (item["rank"], item["sort_dt"]))
+    return result
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
-        return "дату и время уточните"
+        return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(TZ)
-        today = datetime.now(TZ).date()
-        day = "сегодня" if parsed.date() == today else parsed.strftime("%d.%m")
-        return f"{day}, {parsed:%H:%M}"
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.astimezone(TZ) if dt.tzinfo else dt.replace(tzinfo=TZ)
     except ValueError:
-        return value[:40]
+        return None
+
+
+def merge_unique(primary: list[dict], secondary: list[dict]) -> list[dict]:
+    merged, seen = [], set()
+    for item in (*primary, *secondary):
+        key = _norm_title_key(item["title"])
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return merged
 
 
 def weather_day() -> list[str]:
@@ -191,7 +467,7 @@ def weather_day() -> list[str]:
             "&hourly=temperature_2m,apparent_temperature,precipitation_probability,"
             "wind_speed_10m,weather_code&timezone=Asia%2FAlmaty&forecast_days=1"
         )
-        data = json.loads(fetch(url))
+        data = json.loads(fetch(url, accept="application/json"))
         hourly, daily = data["hourly"], data["daily"]
         lines = ["ПОГОДА НА ВЕСЬ ДЕНЬ"]
         for label, hour in (("Утро", "09:00"), ("День", "13:00"), ("Вечер", "18:00"), ("Ночь", "21:00")):
@@ -203,13 +479,16 @@ def weather_day() -> list[str]:
             wind = round(hourly["wind_speed_10m"][index])
             rain = hourly["precipitation_probability"][index]
             condition = WEATHER_CODES.get(hourly["weather_code"][index], "условия уточняются")
-            lines.append(f"{label} {hour}: {temp:+d} °C, ощущается как {feels:+d} °C, {condition}, ветер {wind} км/ч, осадки {rain}%.")
+            lines.append(
+                f"{label} {hour}: {temp:+d} °C, ощущается как {feels:+d} °C, {condition}, ветер {wind} км/ч, осадки {rain}%."
+            )
         low, high = round(daily["temperature_2m_min"][0]), round(daily["temperature_2m_max"][0])
         sunrise = daily["sunrise"][0][-5:]
         sunset = daily["sunset"][0][-5:]
         lines.append(f"За день: {low:+d}…{high:+d} °C. Восход {sunrise}, закат {sunset}.")
         return lines
-    except (KeyError, TypeError, ValueError, urllib.error.URLError, TimeoutError):
+    except (KeyError, TypeError, ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        LOG.warning("Погода Open-Meteo недоступна: %s", exc)
         return ["ПОГОДА НА ВЕСЬ ДЕНЬ", "Прогноз сейчас недоступен. Проверьте погоду перед выходом."]
 
 
@@ -223,40 +502,112 @@ def block(title: str, items: list[dict], maximum: int = 3) -> list[str]:
     return lines
 
 
+def split_message(text: str, limit: int = 3800) -> list[str]:
+    parts: list[str] = []
+    while text:
+        if len(text) <= limit:
+            parts.append(text)
+            break
+        cut_at = text.rfind("\n", 0, limit)
+        cut_at = limit if cut_at < limit // 3 else cut_at
+        parts.append(text[:cut_at].rstrip())
+        text = text[cut_at:].lstrip("\n")
+    return parts
+
+
 def send_telegram(text: str) -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat = os.getenv("TELEGRAM_CHAT_ID", "")
     if not chat or not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
         raise RuntimeError("TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы")
-    body = urllib.parse.urlencode({
-        "chat_id": chat, "text": text, "disable_web_page_preview": "true"
-    }).encode()
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage", data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}, method="POST",
+    parts = split_message(text)
+    for idx, part in enumerate(parts, 1):
+        body = urllib.parse.urlencode({
+            "chat_id": chat, "text": part, "disable_web_page_preview": "true",
+        }).encode()
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=35) as response:
+            if not json.loads(response.read()).get("ok"):
+                raise RuntimeError(f"Telegram отклонил часть {idx}")
+    LOG.info("Отправлено в Telegram: %d символов (%d сообщ.)", len(text), len(parts))
+
+
+def build_message(now: datetime | None = None) -> str:
+    now = now or datetime.now(TZ)
+    errors: list[str] = []
+
+    astana_grouped: dict[str, list[dict]] = {"ТЕАТР": [], "КИНО": [], "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": []}
+    try:
+        astana_grouped = parse_astanakz_events(fetch(CITY_EVENTS_URL), now)
+        LOG.info(
+            "Astana.kz: театр=%d, кино=%d, события=%d",
+            len(astana_grouped["ТЕАТР"]), len(astana_grouped["КИНО"]), len(astana_grouped["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"]),
+        )
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        errors.append(f"Astana.kz: {type(exc).__name__}")
+        LOG.warning("Astana.kz ошибка: %s", exc)
+
+    teatr_list: list[dict] = []
+    try:
+        teatr_list = theatre_items(fetch(THEATRE_URL), now)
+        LOG.info("Teatr.kz: %d карточек", len(teatr_list))
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        errors.append(f"Teatr.kz: {type(exc).__name__}")
+        LOG.warning("Teatr.kz ошибка: %s", exc)
+
+    cinema_list: list[dict] = []
+    try:
+        cinema_list = cinema_items(fetch(CINEMA_URL))
+        LOG.info("Kinoafisha: %d фильмов", len(cinema_list))
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        errors.append(f"Kinoafisha: {type(exc).__name__}")
+        LOG.warning("Kinoafisha ошибка: %s", exc)
+
+    hub_list: list[dict] = []
+    try:
+        hub_list = astanahub_events(fetch(ASTANA_HUB_ASTANA_API, accept="application/json"), now, astana_only=True)
+        if len(hub_list) < 3:
+            extra_hub = astanahub_events(fetch(ASTANA_HUB_ALL_API, accept="application/json"), now, astana_only=False)
+            hub_list = merge_unique(hub_list, extra_hub)
+        LOG.info("Astana Hub API: %d событий", len(hub_list))
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        errors.append(f"Astana Hub: {type(exc).__name__}")
+        LOG.warning("Astana Hub API ошибка: %s", exc)
+
+    sxodim_list: list[dict] = []
+    try:
+        sxodim_list = sxodim_items(fetch(SXODIM_URL))
+        LOG.info("Sxodim.com: %d событий", len(sxodim_list))
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        errors.append(f"Sxodim: {type(exc).__name__}")
+        LOG.warning("Sxodim ошибка: %s", exc)
+
+    # Combine & sort theatre by soonest date so today's shows always appear before future dates.
+    theatre_all = merge_unique(astana_grouped["ТЕАТР"], teatr_list)
+    theatre_all.sort(key=lambda item: item.get("sort_dt", now + timedelta(days=30)))
+
+    # Enrich cinema with Astana.kz exact showtimes if Kinoafisha is empty; otherwise prefer Kinoafisha with genre/rating.
+    cinema_all = merge_unique(cinema_list, astana_grouped["КИНО"])
+    other_all = merge_unique(astana_grouped["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"], sxodim_list)
+
+    sections = {
+        "ТЕАТР": theatre_all,
+        "КИНО": cinema_all,
+        "КОНФЕРЕНЦИИ И IT": hub_list,
+        "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": other_all,
+    }
+    LOG.info(
+        "Итого по блокам: театр=%d, кино=%d, IT=%d, выставки/другое=%d",
+        len(sections["ТЕАТР"]), len(sections["КИНО"]),
+        len(sections["КОНФЕРЕНЦИИ И IT"]), len(sections["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"]),
     )
-    with urllib.request.urlopen(request, timeout=35) as response:
-        if not json.loads(response.read()).get("ok"):
-            raise RuntimeError("Telegram отклонил сообщение")
 
-
-def build_message() -> str:
-    sections = {"ТЕАТР": [], "КИНО": [], "КОНФЕРЕНЦИИ И IT": [], "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": []}
-    errors = []
-    for name, url, parser, section in (
-        ("театр", THEATRE_URL, theatre_items, "ТЕАТР"),
-        ("кино", CINEMA_URL, cinema_items, "КИНО"),
-        ("Astana Hub", HUB_URL, lambda page: jsonld_events(page, HUB_URL), "КОНФЕРЕНЦИИ И IT"),
-        ("конференции", CONFERENCE_URL, conference_items, "КОНФЕРЕНЦИИ И IT"),
-        ("Astana.kz", CITY_EVENTS_URL, lambda page: jsonld_events(page, CITY_EVENTS_URL), "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"),
-        ("Ticketon", TICKETON_URL, lambda page: jsonld_events(page, TICKETON_URL), "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"),
-    ):
-        try:
-            sections[section].extend(parser(fetch(url)))
-        except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError) as exc:
-            errors.append(f"{name}: {type(exc).__name__}")
-
-    today = datetime.now(TZ).strftime("%d.%m.%Y")
+    today = now.strftime("%d.%m.%Y")
     lines = ["АФИША АСТАНЫ", f"Дата: {today}", ""]
     lines += weather_day() + [""]
     for title in ("ТЕАТР", "КИНО", "КОНФЕРЕНЦИИ И IT", "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"):
@@ -268,8 +619,13 @@ def build_message() -> str:
 
 
 if __name__ == "__main__":
-    message = build_message()
-    if os.getenv("DRY_RUN") == "1":
-        print(message)
-    else:
-        send_telegram(message)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        message = build_message()
+        if os.getenv("DRY_RUN") == "1":
+            print(message)
+        else:
+            send_telegram(message)
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("СБОЙ: %s", exc)
+        sys.exit(1)

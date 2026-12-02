@@ -2,7 +2,8 @@ name: Astana daily events guide
 
 on:
   schedule:
-    - cron: '0 5 * * *'  # 10:00 Asia/Almaty (UTC+5)
+    # 09:17 Asia/Almaty (UTC+5); off-:00 minute avoids GitHub Actions top-of-hour queue delays.
+    - cron: '17 4 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -22,10 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
       - name: Build and send full-day Astana events guide
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
