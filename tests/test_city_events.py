@@ -152,10 +152,35 @@ class CityEventsParserTests(unittest.TestCase):
         self.assertEqual(items[0]["url"], "https://sxodim.com/astana/event/van-gogh")
 
     def test_split_message_respects_telegram_limit(self) -> None:
-        text = "\n".join(f"Строка {i}: " + "x" * 90 for i in range(60))
+        text = "\n\n".join(f"<b>Карточка {i}</b>\n" + "x" * 90 for i in range(40))
         parts = ce.split_message(text, limit=1000)
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(len(part) <= 1000 for part in parts))
+        self.assertTrue(all(part.count("<b>") == part.count("</b>") for part in parts))
+
+    def test_aqi_label_and_weekend_section_limits(self) -> None:
+        self.assertEqual(ce.aqi_label(15), "отличное")
+        self.assertEqual(ce.aqi_label(46), "умеренное")
+        self.assertEqual(ce.aqi_label(95), "плохое")
+        wed = datetime(2026, 12, 2, 10, 0, tzinfo=ce.TZ)  # Wednesday
+        thu = datetime(2026, 12, 3, 10, 0, tzinfo=ce.TZ)  # Thursday
+        fri = datetime(2026, 12, 4, 10, 0, tzinfo=ce.TZ)  # Friday
+        self.assertEqual(ce.section_limit("КИНО", wed), 2)
+        self.assertEqual(ce.section_limit("КИНО", thu), 3)
+        self.assertEqual(ce.section_limit("ТЕАТР", fri), 4)
+
+    def test_block_renders_escaped_html_and_expandable_quote(self) -> None:
+        items = [{
+            "title": "A & B <Live>",
+            "when": "сегодня, 19:00",
+            "place": "Astana Hub",
+            "about": "Очень длинное подробное описание мероприятия " * 4,
+            "url": "https://astanahub.com/ru/event/test?a=1&b=2",
+        }]
+        rendered = "\n".join(ce.block("КОНФЕРЕНЦИИ И IT", items))
+        self.assertIn("A &amp; B &lt;Live&gt;", rendered)
+        self.assertIn("https://astanahub.com/ru/event/test?a=1&amp;b=2", rendered)
+        self.assertIn("<blockquote expandable>", rendered)
 
 
 if __name__ == "__main__":

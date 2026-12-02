@@ -459,60 +459,191 @@ def merge_unique(primary: list[dict], secondary: list[dict]) -> list[dict]:
     return merged
 
 
+RU_WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+SECTION_ICONS = {
+    "ТЕАТР": "🎭",
+    "КИНО": "🎬",
+    "КОНФЕРЕНЦИИ И IT": "💻",
+    "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": "🎨",
+}
+
+
+def esc(value: str) -> str:
+    return html.escape(str(value or ""), quote=True)
+
+
+def aqi_label(aqi: float) -> str:
+    if aqi <= 20:
+        return "отличное"
+    if aqi <= 40:
+        return "хорошее"
+    if aqi <= 60:
+        return "умеренное"
+    if aqi <= 80:
+        return "повышенное"
+    return "плохое"
+
+
+def air_quality_summary() -> tuple[str | None, float]:
+    """Fetch Astana European AQI & PM2.5 from Open-Meteo Air Quality API."""
+    url = (
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=51.1694&longitude=71.4491"
+        "&hourly=european_aqi,pm2_5&timezone=Asia%2FAlmaty&forecast_days=1"
+    )
+    try:
+        data = json.loads(fetch(url, accept="application/json", attempts=2, timeout=12))
+        hourly = data.get("hourly") or {}
+        aqis = [x for x in (hourly.get("european_aqi") or []) if isinstance(x, (int, float))]
+        pms = [x for x in (hourly.get("pm2_5") or []) if isinstance(x, (int, float))]
+        if not aqis:
+            return None, 0.0
+        peak_aqi = max(aqis)
+        peak_pm = max(pms) if pms else 0.0
+        pm_part = f", PM2.5 до {peak_pm:.0f} мкг/м³" if pms else ""
+        return f"Воздух: AQI {round(peak_aqi)} ({aqi_label(peak_aqi)}){pm_part}.", float(peak_aqi)
+    except (KeyError, TypeError, ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        LOG.warning("Open-Meteo Air Quality недоступен: %s", exc)
+        return None, 0.0
+
+
 def weather_day() -> list[str]:
     try:
         url = (
             "https://api.open-meteo.com/v1/forecast?latitude=51.1694&longitude=71.4491"
-            "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset"
+            "&daily=temperature_2m_max,temperature_2m_min,wind_gusts_10m_max,sunrise,sunset"
             "&hourly=temperature_2m,apparent_temperature,precipitation_probability,"
             "wind_speed_10m,weather_code&timezone=Asia%2FAlmaty&forecast_days=1"
         )
         data = json.loads(fetch(url, accept="application/json"))
         hourly, daily = data["hourly"], data["daily"]
-        lines = ["ПОГОДА НА ВЕСЬ ДЕНЬ"]
+
+        low, high = round(daily["temperature_2m_min"][0]), round(daily["temperature_2m_max"][0])
+        gusts = round((daily.get("wind_gusts_10m_max") or [0])[0] or 0)
+        sunrise = daily["sunrise"][0][-5:]
+        sunset = daily["sunset"][0][-5:]
+
+        slot_lines: list[str] = []
+        min_feels: int | None = None
         for label, hour in (("Утро", "09:00"), ("День", "13:00"), ("Вечер", "18:00"), ("Ночь", "21:00")):
             index = next((i for i, value in enumerate(hourly["time"]) if value.endswith(hour)), None)
             if index is None:
                 continue
             temp = round(hourly["temperature_2m"][index])
             feels = round(hourly["apparent_temperature"][index])
+            min_feels = feels if min_feels is None else min(min_feels, feels)
             wind = round(hourly["wind_speed_10m"][index])
             rain = hourly["precipitation_probability"][index]
             condition = WEATHER_CODES.get(hourly["weather_code"][index], "условия уточняются")
-            lines.append(
-                f"{label} {hour}: {temp:+d} °C, ощущается как {feels:+d} °C, {condition}, ветер {wind} км/ч, осадки {rain}%."
+            slot_lines.append(
+                f"{label} {hour}: {temp:+d} °C (ощущ. {feels:+d} °C), {condition}, ветер {wind} км/ч, осадки {rain}%"
             )
-        low, high = round(daily["temperature_2m_min"][0]), round(daily["temperature_2m_max"][0])
-        sunrise = daily["sunrise"][0][-5:]
-        sunset = daily["sunset"][0][-5:]
-        lines.append(f"За день: {low:+d}…{high:+d} °C. Восход {sunrise}, закат {sunset}.")
+
+        aqi_line, peak_aqi = air_quality_summary()
+        gust_part = f" · порывы до {gusts} км/ч" if gusts >= 25 else ""
+        lines = [
+            "<b>🌤 ПОГОДА И ВОЗДУХ</b>",
+            f"За день: <b>{low:+d}…{high:+d} °C</b>{gust_part} · восход {sunrise}, закат {sunset}",
+        ]
+        if aqi_line:
+            lines.append(esc(aqi_line))
+
+        advisories: list[str] = []
+        if min_feels is not None and min_feels <= -20:
+            advisories.append(f"мороз (ощущается до {min_feels:+d} °C)")
+        if gusts >= 45:
+            advisories.append(f"сильный ветер (порывы до {gusts} км/ч)")
+        if peak_aqi >= 65:
+            advisories.append("повышенное загрязнение воздуха")
+        if advisories:
+            lines.append(f"⚠️ <i>Обратите внимание: {esc(', '.join(advisories))}.</i>")
+
+        if slot_lines:
+            lines.append("<blockquote expandable>" + "\n".join(esc(s) for s in slot_lines) + "</blockquote>")
         return lines
     except (KeyError, TypeError, ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
         LOG.warning("Погода Open-Meteo недоступна: %s", exc)
-        return ["ПОГОДА НА ВЕСЬ ДЕНЬ", "Прогноз сейчас недоступен. Проверьте погоду перед выходом."]
+        return ["<b>🌤 ПОГОДА И ВОЗДУХ</b>", "Прогноз сейчас недоступен. Проверьте погоду перед выходом."]
+
+
+def section_limit(title: str, now: datetime) -> int:
+    """Weekend mode (Fri/Sat) shows a wider lineup; weekdays keep cinema compact."""
+    weekday = now.weekday()  # 0=Mon .. 6=Sun
+    if weekday in (4, 5):  # Friday / Saturday -> Weekend Guide
+        return 3 if title == "КИНО" else 4
+    if title == "КИНО":
+        return 3 if weekday == 3 else 2  # Thursday is cinema premiere day
+    return 3
 
 
 def block(title: str, items: list[dict], maximum: int = 3) -> list[str]:
-    lines = [title]
+    icon = SECTION_ICONS.get(title, "📌")
+    lines = [f"<b>{icon} {esc(title)}</b>"]
     if not items:
-        return lines + ["Пока нет карточек с подтвержденными данными.", ""]
+        return lines + ["<i>Пока нет карточек с подтверждёнными данными.</i>", ""]
     for item in items[:maximum]:
         details = " · ".join(part for part in (item["when"], item["place"]) if part)
-        lines += [item["title"], details, f"О чем: {item['about']}", item["url"], ""]
+        url = esc(item["url"])
+        card_lines = [
+            f"• <a href=\"{url}\"><b>{esc(item['title'])}</b></a>",
+            f"  <i>{esc(details)}</i>",
+        ]
+        about = item.get("about", "").strip()
+        if about:
+            if len(about) > 90:
+                card_lines.append(f"<blockquote expandable>{esc(about)}</blockquote>")
+            else:
+                card_lines.append(f"  {esc(about)}")
+        lines.append("\n".join(card_lines))
+    lines.append("")
     return lines
 
 
 def split_message(text: str, limit: int = 3800) -> list[str]:
+    """Split HTML text cleanly on blank-line boundaries so HTML tags are never torn apart."""
+    chunks = text.split("\n\n")
     parts: list[str] = []
-    while text:
-        if len(text) <= limit:
-            parts.append(text)
-            break
-        cut_at = text.rfind("\n", 0, limit)
-        cut_at = limit if cut_at < limit // 3 else cut_at
-        parts.append(text[:cut_at].rstrip())
-        text = text[cut_at:].lstrip("\n")
+    current = ""
+    for chunk in chunks:
+        candidate = f"{current}\n\n{chunk}" if current else chunk
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            parts.append(current)
+            current = ""
+        if len(chunk) <= limit:
+            current = chunk
+        else:
+            # Rare fallback if a single paragraph exceeds limit.
+            rest = chunk
+            while rest:
+                if len(rest) <= limit:
+                    current = rest
+                    break
+                cut_at = rest.rfind("\n", 0, limit)
+                cut_at = limit if cut_at < limit // 3 else cut_at
+                parts.append(rest[:cut_at].rstrip())
+                rest = rest[cut_at:].lstrip("\n")
+    if current:
+        parts.append(current)
     return parts
+
+
+def _strip_html(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+def _post_telegram(token: str, payload: dict[str, str]) -> None:
+    body = urllib.parse.urlencode(payload).encode()
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=35) as response:
+        if not json.loads(response.read()).get("ok"):
+            raise RuntimeError("Telegram отклонил сообщение")
 
 
 def send_telegram(text: str) -> None:
@@ -522,18 +653,17 @@ def send_telegram(text: str) -> None:
         raise RuntimeError("TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы")
     parts = split_message(text)
     for idx, part in enumerate(parts, 1):
-        body = urllib.parse.urlencode({
-            "chat_id": chat, "text": part, "disable_web_page_preview": "true",
-        }).encode()
-        request = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=35) as response:
-            if not json.loads(response.read()).get("ok"):
-                raise RuntimeError(f"Telegram отклонил часть {idx}")
+        try:
+            _post_telegram(token, {
+                "chat_id": chat, "text": part, "parse_mode": "HTML", "disable_web_page_preview": "true",
+            })
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400:
+                raise
+            LOG.warning("Telegram отклонил HTML в части %d, отправляю plain text", idx)
+            _post_telegram(token, {
+                "chat_id": chat, "text": _strip_html(part), "disable_web_page_preview": "true",
+            })
     LOG.info("Отправлено в Telegram: %d символов (%d сообщ.)", len(text), len(parts))
 
 
@@ -607,14 +737,16 @@ def build_message(now: datetime | None = None) -> str:
         len(sections["КОНФЕРЕНЦИИ И IT"]), len(sections["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"]),
     )
 
-    today = now.strftime("%d.%m.%Y")
-    lines = ["АФИША АСТАНЫ", f"Дата: {today}", ""]
+    is_weekend = now.weekday() in (4, 5)
+    header = "<b>АФИША АСТАНЫ · ГИД НА ВЫХОДНЫЕ</b>" if is_weekend else "<b>АФИША АСТАНЫ</b>"
+    day_str = f"{now.strftime('%d.%m.%Y')} ({RU_WEEKDAYS[now.weekday()]})"
+    lines = [header, f"<i>📅 {day_str}</i>", ""]
     lines += weather_day() + [""]
     for title in ("ТЕАТР", "КИНО", "КОНФЕРЕНЦИИ И IT", "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"):
-        lines += block(title, sections[title])
-    lines.append("Время, площадку и наличие билетов проверьте по ссылке перед выходом.")
+        lines += block(title, sections[title], maximum=section_limit(title, now))
+    lines.append("<i>Время, площадку и наличие билетов проверяйте по ссылке перед выходом.</i>")
     if errors:
-        lines.append("Временно недоступны источники: " + ", ".join(errors) + ".")
+        lines.append("<i>Временно недоступны источники: " + esc(", ".join(errors)) + ".</i>")
     return "\n".join(lines).strip()
 
 
