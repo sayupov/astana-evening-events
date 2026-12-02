@@ -1,6 +1,8 @@
 name: Astana daily events guide
 
 on:
+  pull_request:
+    branches: [main]
   schedule:
     # 09:17 Asia/Almaty (UTC+5); off-:00 minute avoids GitHub Actions top-of-hour queue delays.
     - cron: '17 4 * * *'
@@ -15,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: astana-evening-events
+  group: astana-evening-events-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -30,6 +32,7 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Build and send full-day Astana events guide
+        if: github.event_name != 'pull_request'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

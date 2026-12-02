@@ -152,10 +152,32 @@ class CityEventsParserTests(unittest.TestCase):
         self.assertEqual(items[0]["url"], "https://sxodim.com/astana/event/van-gogh")
 
     def test_split_message_respects_telegram_limit(self) -> None:
-        text = "\n".join(f"Строка {i}: " + "x" * 90 for i in range(60))
+        text = "\n\n".join(f"<b>Событие {i}</b>\n" + "Описание " * 18 for i in range(25))
         parts = ce.split_message(text, limit=1000)
         self.assertGreater(len(parts), 1)
-        self.assertTrue(all(len(part) <= 1000 for part in parts))
+        for part in parts:
+            self.assertLessEqual(len(part), 1000)
+            self.assertEqual(part.count("<b>"), part.count("</b>"))
+
+    def test_weather_tip_adapts_to_frost_rain_and_comfort(self) -> None:
+        self.assertIn("Морозный", ce.weather_tip(-18, 12, 10))
+        self.assertIn("зонт", ce.weather_tip(8, 10, 75))
+        self.assertIn("прогулка", ce.weather_tip(18, 10, 5))
+
+    def test_block_renders_clickable_escaped_html(self) -> None:
+        rendered = ce.block(
+            "ТЕАТР",
+            [{
+                "title": "Ромео & Джульетта <Премьера>",
+                "when": "сегодня, 19:00",
+                "place": "Astana Opera",
+                "about": "Балет · 12+",
+                "url": "https://teatr.kz/show?a=1&b=2",
+            }],
+        )
+        self.assertIn("🎭 <b>ТЕАТР</b>", rendered)
+        self.assertIn("Ромео &amp; Джульетта &lt;Премьера&gt;", rendered)
+        self.assertIn('href="https://teatr.kz/show?a=1&amp;b=2"', rendered)
 
 
 if __name__ == "__main__":
