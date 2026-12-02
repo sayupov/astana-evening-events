@@ -22,12 +22,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Almaty")
 LOG = logging.getLogger("city_events")
-UA = "Mozilla/5.0 (compatible; AstanaEventsGuide/3.0; +https://github.com/sayupov/astana-evening-events)"
+UA = "Mozilla/5.0 (compatible; AstanaEventsGuide/4.0; +https://github.com/sayupov/astana-evening-events)"
 
 THEATRE_URL = "https://teatr.kz/ru/astana"
 CINEMA_URL = "https://kz.kinoafisha.info/astana/movies/"
@@ -472,6 +473,12 @@ def esc(value: str) -> str:
     return html.escape(str(value or ""), quote=True)
 
 
+def strip_html(text: str) -> str:
+    text = re.sub(r'<a\s+href="([^"]+)">(?:<b>)?([^<]+)(?:</b>)?</a>', r"\2 (\1)", text)
+    text = re.sub(r"</?(?:b|i|u|s|code|pre|blockquote(?:\s+expandable)?)>", "", text)
+    return html.unescape(text)
+
+
 def aqi_label(aqi: float) -> str:
     if aqi <= 20:
         return "отличное"
@@ -506,7 +513,22 @@ def air_quality_summary() -> tuple[str | None, float]:
         return None, 0.0
 
 
-def weather_day() -> list[str]:
+def weather_tip(evening_feels: int, max_wind: int, max_rain: int) -> str:
+    """Return a concise, deterministic practical tip based on real forecast numbers."""
+    if evening_feels <= -15:
+        return "Морозный вечер — комфортнее выбирать площадки в помещении и одеться потеплее."
+    if max_rain >= 55:
+        return "Высокий шанс осадков — захватите зонт или планируйте досуг в помещении."
+    if evening_feels <= 0 and max_wind >= 22:
+        return "Прохладно и ветрено — пригодится тёплая непродуваемая одежда."
+    if evening_feels <= 2:
+        return "Вечером прохладно — одевайтесь теплее."
+    if evening_feels >= 14 and max_wind < 22 and max_rain < 30:
+        return "Комфортная погода — отлично подойдёт и вечерняя прогулка."
+    return "Обычная погода для Астаны — ориентируйтесь на ветер перед выходом."
+
+
+def weather_day(aqi_result: tuple[str | None, float] | None = None) -> list[str]:
     try:
         url = (
             "https://api.open-meteo.com/v1/forecast?latitude=51.1694&longitude=71.4491"
@@ -524,6 +546,8 @@ def weather_day() -> list[str]:
 
         slot_lines: list[str] = []
         min_feels: int | None = None
+        evening_feels: int | None = None
+        max_wind, max_rain = 0, 0
         for label, hour in (("Утро", "09:00"), ("День", "13:00"), ("Вечер", "18:00"), ("Ночь", "21:00")):
             index = next((i for i, value in enumerate(hourly["time"]) if value.endswith(hour)), None)
             if index is None:
@@ -531,18 +555,22 @@ def weather_day() -> list[str]:
             temp = round(hourly["temperature_2m"][index])
             feels = round(hourly["apparent_temperature"][index])
             min_feels = feels if min_feels is None else min(min_feels, feels)
+            if hour == "18:00":
+                evening_feels = feels
             wind = round(hourly["wind_speed_10m"][index])
-            rain = hourly["precipitation_probability"][index]
+            rain = int(hourly["precipitation_probability"][index] or 0)
+            max_wind = max(max_wind, wind)
+            max_rain = max(max_rain, rain)
             condition = WEATHER_CODES.get(hourly["weather_code"][index], "условия уточняются")
             slot_lines.append(
                 f"{label} {hour}: {temp:+d} °C (ощущ. {feels:+d} °C), {condition}, ветер {wind} км/ч, осадки {rain}%"
             )
 
-        aqi_line, peak_aqi = air_quality_summary()
+        aqi_line, peak_aqi = aqi_result if aqi_result is not None else air_quality_summary()
         gust_part = f" · порывы до {gusts} км/ч" if gusts >= 25 else ""
         lines = [
             "<b>🌤 ПОГОДА И ВОЗДУХ</b>",
-            f"За день: <b>{low:+d}…{high:+d} °C</b>{gust_part} · восход {sunrise}, закат {sunset}",
+            f"За день: <b>{low:+d}…{high:+d} °C</b>{gust_part} · 🌅 {sunrise} / 🌇 {sunset}",
         ]
         if aqi_line:
             lines.append(esc(aqi_line))
@@ -556,6 +584,8 @@ def weather_day() -> list[str]:
             advisories.append("повышенное загрязнение воздуха")
         if advisories:
             lines.append(f"⚠️ <i>Обратите внимание: {esc(', '.join(advisories))}.</i>")
+        elif evening_feels is not None:
+            lines.append(f"💡 <i>{esc(weather_tip(evening_feels, max_wind, max_rain))}</i>")
 
         if slot_lines:
             lines.append("<blockquote expandable>" + "\n".join(esc(s) for s in slot_lines) + "</blockquote>")
@@ -567,11 +597,11 @@ def weather_day() -> list[str]:
 
 def section_limit(title: str, now: datetime) -> int:
     """Weekend mode (Fri/Sat) shows a wider lineup; weekdays keep cinema compact."""
-    weekday = now.weekday()  # 0=Mon .. 6=Sun
-    if weekday in (4, 5):  # Friday / Saturday -> Weekend Guide
+    weekday = now.weekday()
+    if weekday in (4, 5):
         return 3 if title == "КИНО" else 4
     if title == "КИНО":
-        return 3 if weekday == 3 else 2  # Thursday is cinema premiere day
+        return 3 if weekday == 3 else 2
     return 3
 
 
@@ -584,10 +614,10 @@ def block(title: str, items: list[dict], maximum: int = 3) -> list[str]:
         details = " · ".join(part for part in (item["when"], item["place"]) if part)
         url = esc(item["url"])
         card_lines = [
-            f"• <a href=\"{url}\"><b>{esc(item['title'])}</b></a>",
+            f'• <a href="{url}"><b>{esc(item["title"])}</b></a>',
             f"  <i>{esc(details)}</i>",
         ]
-        about = item.get("about", "").strip()
+        about = (item.get("about") or "").strip()
         if about:
             if len(about) > 90:
                 card_lines.append(f"<blockquote expandable>{esc(about)}</blockquote>")
@@ -599,129 +629,163 @@ def block(title: str, items: list[dict], maximum: int = 3) -> list[str]:
 
 
 def split_message(text: str, limit: int = 3800) -> list[str]:
-    """Split HTML text cleanly on blank-line boundaries so HTML tags are never torn apart."""
-    chunks = text.split("\n\n")
+    """Split Telegram HTML strictly on block/line boundaries without breaking open tags."""
+    if len(text) <= limit:
+        return [text]
+
+    blocks = text.split("\n\n")
     parts: list[str] = []
     current = ""
-    for chunk in chunks:
+
+    def flush() -> None:
+        nonlocal current
+        if current:
+            parts.append(current)
+            current = ""
+
+    for chunk in blocks:
         candidate = f"{current}\n\n{chunk}" if current else chunk
         if len(candidate) <= limit:
             current = candidate
             continue
-        if current:
-            parts.append(current)
-            current = ""
+        flush()
         if len(chunk) <= limit:
             current = chunk
-        else:
-            # Rare fallback if a single paragraph exceeds limit.
-            rest = chunk
-            while rest:
-                if len(rest) <= limit:
-                    current = rest
-                    break
-                cut_at = rest.rfind("\n", 0, limit)
-                cut_at = limit if cut_at < limit // 3 else cut_at
-                parts.append(rest[:cut_at].rstrip())
-                rest = rest[cut_at:].lstrip("\n")
-    if current:
-        parts.append(current)
+            continue
+        plain_chunk = strip_html(chunk)
+        while plain_chunk:
+            if len(plain_chunk) <= limit:
+                parts.append(plain_chunk)
+                break
+            cut_at = plain_chunk.rfind("\n", 0, limit)
+            cut_at = limit if cut_at < limit // 3 else cut_at
+            parts.append(plain_chunk[:cut_at].rstrip())
+            plain_chunk = plain_chunk[cut_at:].lstrip("\n")
+
+    flush()
     return parts
 
 
-def _strip_html(text: str) -> str:
-    return html.unescape(re.sub(r"<[^>]+>", "", text))
-
-
-def _post_telegram(token: str, payload: dict[str, str]) -> None:
-    body = urllib.parse.urlencode(payload).encode()
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=35) as response:
-        if not json.loads(response.read()).get("ok"):
-            raise RuntimeError("Telegram отклонил сообщение")
-
-
-def send_telegram(text: str) -> None:
+def send_telegram(text: str, *, parse_mode: str = "HTML") -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat = os.getenv("TELEGRAM_CHAT_ID", "")
     if not chat or not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
         raise RuntimeError("TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы")
     parts = split_message(text)
     for idx, part in enumerate(parts, 1):
+        payload = {"chat_id": chat, "text": part, "disable_web_page_preview": "true"}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=urllib.parse.urlencode(payload).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
+            method="POST",
+        )
         try:
-            _post_telegram(token, {
-                "chat_id": chat, "text": part, "parse_mode": "HTML", "disable_web_page_preview": "true",
-            })
+            with urllib.request.urlopen(request, timeout=35) as response:
+                if not json.loads(response.read()).get("ok"):
+                    raise RuntimeError(f"Telegram отклонил часть {idx}")
         except urllib.error.HTTPError as exc:
-            if exc.code != 400:
+            if exc.code == 400 and parse_mode:
+                LOG.warning("Telegram отклонил HTML в части %d — отправляю plain text", idx)
+                plain_req = urllib.request.Request(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    data=urllib.parse.urlencode(
+                        {"chat_id": chat, "text": strip_html(part), "disable_web_page_preview": "true"}
+                    ).encode(),
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
+                    method="POST",
+                )
+                with urllib.request.urlopen(plain_req, timeout=35) as response:
+                    if not json.loads(response.read()).get("ok"):
+                        raise RuntimeError(f"Telegram отклонил часть {idx}")
+            else:
                 raise
-            LOG.warning("Telegram отклонил HTML в части %d, отправляю plain text", idx)
-            _post_telegram(token, {
-                "chat_id": chat, "text": _strip_html(part), "disable_web_page_preview": "true",
-            })
     LOG.info("Отправлено в Telegram: %d символов (%d сообщ.)", len(text), len(parts))
+
+
+def _safe_fetch_astana(now: datetime) -> tuple[dict[str, list[dict]], str | None]:
+    empty: dict[str, list[dict]] = {"ТЕАТР": [], "КИНО": [], "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": []}
+    try:
+        grouped = parse_astanakz_events(fetch(CITY_EVENTS_URL), now)
+        LOG.info(
+            "Astana.kz: театр=%d, кино=%d, события=%d",
+            len(grouped["ТЕАТР"]), len(grouped["КИНО"]), len(grouped["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"]),
+        )
+        return grouped, None
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        LOG.warning("Astana.kz ошибка: %s", exc)
+        return empty, f"Astana.kz: {type(exc).__name__}"
+
+
+def _safe_fetch_teatr(now: datetime) -> tuple[list[dict], str | None]:
+    try:
+        items = theatre_items(fetch(THEATRE_URL), now)
+        LOG.info("Teatr.kz: %d карточек", len(items))
+        return items, None
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        LOG.warning("Teatr.kz ошибка: %s", exc)
+        return [], f"Teatr.kz: {type(exc).__name__}"
+
+
+def _safe_fetch_cinema() -> tuple[list[dict], str | None]:
+    try:
+        items = cinema_items(fetch(CINEMA_URL))
+        LOG.info("Kinoafisha: %d фильмов", len(items))
+        return items, None
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        LOG.warning("Kinoafisha ошибка: %s", exc)
+        return [], f"Kinoafisha: {type(exc).__name__}"
+
+
+def _safe_fetch_hub(now: datetime) -> tuple[list[dict], str | None]:
+    try:
+        items = astanahub_events(fetch(ASTANA_HUB_ASTANA_API, accept="application/json"), now, astana_only=True)
+        if len(items) < 3:
+            extra = astanahub_events(fetch(ASTANA_HUB_ALL_API, accept="application/json"), now, astana_only=False)
+            items = merge_unique(items, extra)
+        LOG.info("Astana Hub API: %d событий", len(items))
+        return items, None
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        LOG.warning("Astana Hub API ошибка: %s", exc)
+        return [], f"Astana Hub: {type(exc).__name__}"
+
+
+def _safe_fetch_sxodim() -> tuple[list[dict], str | None]:
+    try:
+        items = sxodim_items(fetch(SXODIM_URL))
+        LOG.info("Sxodim.com: %d событий", len(items))
+        return items, None
+    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
+        LOG.warning("Sxodim ошибка: %s", exc)
+        return [], f"Sxodim: {type(exc).__name__}"
 
 
 def build_message(now: datetime | None = None) -> str:
     now = now or datetime.now(TZ)
-    errors: list[str] = []
 
-    astana_grouped: dict[str, list[dict]] = {"ТЕАТР": [], "КИНО": [], "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ": []}
-    try:
-        astana_grouped = parse_astanakz_events(fetch(CITY_EVENTS_URL), now)
-        LOG.info(
-            "Astana.kz: театр=%d, кино=%d, события=%d",
-            len(astana_grouped["ТЕАТР"]), len(astana_grouped["КИНО"]), len(astana_grouped["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"]),
-        )
-    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
-        errors.append(f"Astana.kz: {type(exc).__name__}")
-        LOG.warning("Astana.kz ошибка: %s", exc)
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        f_aqi = pool.submit(air_quality_summary)
+        f_astana = pool.submit(_safe_fetch_astana, now)
+        f_teatr = pool.submit(_safe_fetch_teatr, now)
+        f_cinema = pool.submit(_safe_fetch_cinema)
+        f_hub = pool.submit(_safe_fetch_hub, now)
+        f_sxodim = pool.submit(_safe_fetch_sxodim)
+        f_weather = pool.submit(lambda: weather_day(f_aqi.result()))
 
-    teatr_list: list[dict] = []
-    try:
-        teatr_list = theatre_items(fetch(THEATRE_URL), now)
-        LOG.info("Teatr.kz: %d карточек", len(teatr_list))
-    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
-        errors.append(f"Teatr.kz: {type(exc).__name__}")
-        LOG.warning("Teatr.kz ошибка: %s", exc)
+        weather_lines = f_weather.result()
+        astana_grouped, err_astana = f_astana.result()
+        teatr_list, err_teatr = f_teatr.result()
+        cinema_list, err_cinema = f_cinema.result()
+        hub_list, err_hub = f_hub.result()
+        sxodim_list, err_sxodim = f_sxodim.result()
 
-    cinema_list: list[dict] = []
-    try:
-        cinema_list = cinema_items(fetch(CINEMA_URL))
-        LOG.info("Kinoafisha: %d фильмов", len(cinema_list))
-    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
-        errors.append(f"Kinoafisha: {type(exc).__name__}")
-        LOG.warning("Kinoafisha ошибка: %s", exc)
+    errors = [e for e in (err_astana, err_teatr, err_cinema, err_hub, err_sxodim) if e]
 
-    hub_list: list[dict] = []
-    try:
-        hub_list = astanahub_events(fetch(ASTANA_HUB_ASTANA_API, accept="application/json"), now, astana_only=True)
-        if len(hub_list) < 3:
-            extra_hub = astanahub_events(fetch(ASTANA_HUB_ALL_API, accept="application/json"), now, astana_only=False)
-            hub_list = merge_unique(hub_list, extra_hub)
-        LOG.info("Astana Hub API: %d событий", len(hub_list))
-    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
-        errors.append(f"Astana Hub: {type(exc).__name__}")
-        LOG.warning("Astana Hub API ошибка: %s", exc)
-
-    sxodim_list: list[dict] = []
-    try:
-        sxodim_list = sxodim_items(fetch(SXODIM_URL))
-        LOG.info("Sxodim.com: %d событий", len(sxodim_list))
-    except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, OSError) as exc:
-        errors.append(f"Sxodim: {type(exc).__name__}")
-        LOG.warning("Sxodim ошибка: %s", exc)
-
-    # Combine & sort theatre by soonest date so today's shows always appear before future dates.
     theatre_all = merge_unique(astana_grouped["ТЕАТР"], teatr_list)
     theatre_all.sort(key=lambda item: item.get("sort_dt", now + timedelta(days=30)))
 
-    # Enrich cinema with Astana.kz exact showtimes if Kinoafisha is empty; otherwise prefer Kinoafisha with genre/rating.
     cinema_all = merge_unique(cinema_list, astana_grouped["КИНО"])
     other_all = merge_unique(astana_grouped["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"], sxodim_list)
 
@@ -738,13 +802,13 @@ def build_message(now: datetime | None = None) -> str:
     )
 
     is_weekend = now.weekday() in (4, 5)
-    header = "<b>АФИША АСТАНЫ · ГИД НА ВЫХОДНЫЕ</b>" if is_weekend else "<b>АФИША АСТАНЫ</b>"
+    header = "🏙 <b>АФИША АСТАНЫ · ГИД НА ВЫХОДНЫЕ</b>" if is_weekend else "🏙 <b>АФИША АСТАНЫ</b>"
     day_str = f"{now.strftime('%d.%m.%Y')} ({RU_WEEKDAYS[now.weekday()]})"
     lines = [header, f"<i>📅 {day_str}</i>", ""]
-    lines += weather_day() + [""]
+    lines += weather_lines + [""]
     for title in ("ТЕАТР", "КИНО", "КОНФЕРЕНЦИИ И IT", "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"):
         lines += block(title, sections[title], maximum=section_limit(title, now))
-    lines.append("<i>Время, площадку и наличие билетов проверяйте по ссылке перед выходом.</i>")
+    lines.append("<i>Время, площадку и наличие билетов уточняйте по ссылке перед выходом.</i>")
     if errors:
         lines.append("<i>Временно недоступны источники: " + esc(", ".join(errors)) + ".</i>")
     return "\n".join(lines).strip()
