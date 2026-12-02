@@ -460,6 +460,7 @@ def merge_unique(primary: list[dict], secondary: list[dict]) -> list[dict]:
     return merged
 
 
+RU_WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 SECTION_ICONS = {
     "ТЕАТР": "🎭",
     "КИНО": "🎬",
@@ -469,13 +470,47 @@ SECTION_ICONS = {
 
 
 def esc(value: str) -> str:
-    return html.escape(value or "", quote=True)
+    return html.escape(str(value or ""), quote=True)
 
 
 def strip_html(text: str) -> str:
     text = re.sub(r'<a\s+href="([^"]+)">(?:<b>)?([^<]+)(?:</b>)?</a>', r"\2 (\1)", text)
-    text = re.sub(r"</?(?:b|i|u|s|code|pre|blockquote)>", "", text)
+    text = re.sub(r"</?(?:b|i|u|s|code|pre|blockquote(?:\s+expandable)?)>", "", text)
     return html.unescape(text)
+
+
+def aqi_label(aqi: float) -> str:
+    if aqi <= 20:
+        return "отличное"
+    if aqi <= 40:
+        return "хорошее"
+    if aqi <= 60:
+        return "умеренное"
+    if aqi <= 80:
+        return "повышенное"
+    return "плохое"
+
+
+def air_quality_summary() -> tuple[str | None, float]:
+    """Fetch Astana European AQI & PM2.5 from Open-Meteo Air Quality API."""
+    url = (
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=51.1694&longitude=71.4491"
+        "&hourly=european_aqi,pm2_5&timezone=Asia%2FAlmaty&forecast_days=1"
+    )
+    try:
+        data = json.loads(fetch(url, accept="application/json", attempts=2, timeout=12))
+        hourly = data.get("hourly") or {}
+        aqis = [x for x in (hourly.get("european_aqi") or []) if isinstance(x, (int, float))]
+        pms = [x for x in (hourly.get("pm2_5") or []) if isinstance(x, (int, float))]
+        if not aqis:
+            return None, 0.0
+        peak_aqi = max(aqis)
+        peak_pm = max(pms) if pms else 0.0
+        pm_part = f", PM2.5 до {peak_pm:.0f} мкг/м³" if pms else ""
+        return f"Воздух: AQI {round(peak_aqi)} ({aqi_label(peak_aqi)}){pm_part}.", float(peak_aqi)
+    except (KeyError, TypeError, ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        LOG.warning("Open-Meteo Air Quality недоступен: %s", exc)
+        return None, 0.0
 
 
 def weather_tip(evening_feels: int, max_wind: int, max_rain: int) -> str:
@@ -493,65 +528,104 @@ def weather_tip(evening_feels: int, max_wind: int, max_rain: int) -> str:
     return "Обычная погода для Астаны — ориентируйтесь на ветер перед выходом."
 
 
-def weather_day() -> str:
+def weather_day(aqi_result: tuple[str | None, float] | None = None) -> list[str]:
     try:
         url = (
             "https://api.open-meteo.com/v1/forecast?latitude=51.1694&longitude=71.4491"
-            "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset"
+            "&daily=temperature_2m_max,temperature_2m_min,wind_gusts_10m_max,sunrise,sunset"
             "&hourly=temperature_2m,apparent_temperature,precipitation_probability,"
             "wind_speed_10m,weather_code&timezone=Asia%2FAlmaty&forecast_days=1"
         )
         data = json.loads(fetch(url, accept="application/json"))
         hourly, daily = data["hourly"], data["daily"]
-        rows: list[str] = []
+
+        low, high = round(daily["temperature_2m_min"][0]), round(daily["temperature_2m_max"][0])
+        gusts = round((daily.get("wind_gusts_10m_max") or [0])[0] or 0)
+        sunrise = daily["sunrise"][0][-5:]
+        sunset = daily["sunset"][0][-5:]
+
+        slot_lines: list[str] = []
+        min_feels: int | None = None
         evening_feels: int | None = None
         max_wind, max_rain = 0, 0
-
         for label, hour in (("Утро", "09:00"), ("День", "13:00"), ("Вечер", "18:00"), ("Ночь", "21:00")):
             index = next((i for i, value in enumerate(hourly["time"]) if value.endswith(hour)), None)
             if index is None:
                 continue
             temp = round(hourly["temperature_2m"][index])
             feels = round(hourly["apparent_temperature"][index])
-            wind = round(hourly["wind_speed_10m"][index])
-            rain = int(hourly["precipitation_probability"][index] or 0)
-            condition = WEATHER_CODES.get(hourly["weather_code"][index], "условия уточняются")
+            min_feels = feels if min_feels is None else min(min_feels, feels)
             if hour == "18:00":
                 evening_feels = feels
+            wind = round(hourly["wind_speed_10m"][index])
+            rain = int(hourly["precipitation_probability"][index] or 0)
             max_wind = max(max_wind, wind)
             max_rain = max(max_rain, rain)
-            rows.append(
-                f"• <b>{label} ({hour}):</b> {temp:+d} °C (ощущается {feels:+d} °C), "
-                f"{esc(condition)}, ветер {wind} км/ч, осадки {rain}%"
+            condition = WEATHER_CODES.get(hourly["weather_code"][index], "условия уточняются")
+            slot_lines.append(
+                f"{label} {hour}: {temp:+d} °C (ощущ. {feels:+d} °C), {condition}, ветер {wind} км/ч, осадки {rain}%"
             )
 
-        low, high = round(daily["temperature_2m_min"][0]), round(daily["temperature_2m_max"][0])
-        sunrise = daily["sunrise"][0][-5:]
-        sunset = daily["sunset"][0][-5:]
-        rows.append(f"🌡 За день: {low:+d}…{high:+d} °C · 🌅 {sunrise} / 🌇 {sunset}")
-        if evening_feels is not None:
-            rows.append(f"💡 <i>{esc(weather_tip(evening_feels, max_wind, max_rain))}</i>")
-        return "🌤 <b>ПОГОДА В АСТАНЕ</b>\n<blockquote>" + "\n".join(rows) + "</blockquote>"
+        aqi_line, peak_aqi = aqi_result if aqi_result is not None else air_quality_summary()
+        gust_part = f" · порывы до {gusts} км/ч" if gusts >= 25 else ""
+        lines = [
+            "<b>🌤 ПОГОДА И ВОЗДУХ</b>",
+            f"За день: <b>{low:+d}…{high:+d} °C</b>{gust_part} · 🌅 {sunrise} / 🌇 {sunset}",
+        ]
+        if aqi_line:
+            lines.append(esc(aqi_line))
+
+        advisories: list[str] = []
+        if min_feels is not None and min_feels <= -20:
+            advisories.append(f"мороз (ощущается до {min_feels:+d} °C)")
+        if gusts >= 45:
+            advisories.append(f"сильный ветер (порывы до {gusts} км/ч)")
+        if peak_aqi >= 65:
+            advisories.append("повышенное загрязнение воздуха")
+        if advisories:
+            lines.append(f"⚠️ <i>Обратите внимание: {esc(', '.join(advisories))}.</i>")
+        elif evening_feels is not None:
+            lines.append(f"💡 <i>{esc(weather_tip(evening_feels, max_wind, max_rain))}</i>")
+
+        if slot_lines:
+            lines.append("<blockquote expandable>" + "\n".join(esc(s) for s in slot_lines) + "</blockquote>")
+        return lines
     except (KeyError, TypeError, ValueError, urllib.error.URLError, TimeoutError, OSError) as exc:
         LOG.warning("Погода Open-Meteo недоступна: %s", exc)
-        return "🌤 <b>ПОГОДА В АСТАНЕ</b>\n<i>Прогноз временно недоступен.</i>"
+        return ["<b>🌤 ПОГОДА И ВОЗДУХ</b>", "Прогноз сейчас недоступен. Проверьте погоду перед выходом."]
 
 
-def block(title: str, items: list[dict], maximum: int = 4) -> str:
+def section_limit(title: str, now: datetime) -> int:
+    """Weekend mode (Fri/Sat) shows a wider lineup; weekdays keep cinema compact."""
+    weekday = now.weekday()
+    if weekday in (4, 5):
+        return 3 if title == "КИНО" else 4
+    if title == "КИНО":
+        return 3 if weekday == 3 else 2
+    return 3
+
+
+def block(title: str, items: list[dict], maximum: int = 3) -> list[str]:
     icon = SECTION_ICONS.get(title, "📌")
-    lines = [f"{icon} <b>{esc(title)}</b>"]
+    lines = [f"<b>{icon} {esc(title)}</b>"]
     if not items:
-        lines.append("<i>Пока нет карточек с подтверждёнными данными.</i>")
-        return "\n".join(lines)
-    for n, item in enumerate(items[:maximum], 1):
+        return lines + ["<i>Пока нет карточек с подтверждёнными данными.</i>", ""]
+    for item in items[:maximum]:
         details = " · ".join(part for part in (item["when"], item["place"]) if part)
-        title_link = f'<a href="{esc(item["url"])}"><b>{esc(item["title"])}</b></a>'
-        card = [f"{n}. {title_link}", f"   ⏰ {esc(details)}"]
+        url = esc(item["url"])
+        card_lines = [
+            f'• <a href="{url}"><b>{esc(item["title"])}</b></a>',
+            f"  <i>{esc(details)}</i>",
+        ]
         about = (item.get("about") or "").strip()
         if about:
-            card.append(f"   <i>{esc(about)}</i>")
-        lines.append("\n".join(card))
-    return "\n\n".join(lines)
+            if len(about) > 90:
+                card_lines.append(f"<blockquote expandable>{esc(about)}</blockquote>")
+            else:
+                card_lines.append(f"  {esc(about)}")
+        lines.append("\n".join(card_lines))
+    lines.append("")
+    return lines
 
 
 def split_message(text: str, limit: int = 3800) -> list[str]:
@@ -691,15 +765,16 @@ def _safe_fetch_sxodim() -> tuple[list[dict], str | None]:
 def build_message(now: datetime | None = None) -> str:
     now = now or datetime.now(TZ)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        f_weather = pool.submit(weather_day)
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        f_aqi = pool.submit(air_quality_summary)
         f_astana = pool.submit(_safe_fetch_astana, now)
         f_teatr = pool.submit(_safe_fetch_teatr, now)
         f_cinema = pool.submit(_safe_fetch_cinema)
         f_hub = pool.submit(_safe_fetch_hub, now)
         f_sxodim = pool.submit(_safe_fetch_sxodim)
+        f_weather = pool.submit(lambda: weather_day(f_aqi.result()))
 
-        weather_block = f_weather.result()
+        weather_lines = f_weather.result()
         astana_grouped, err_astana = f_astana.result()
         teatr_list, err_teatr = f_teatr.result()
         cinema_list, err_cinema = f_cinema.result()
@@ -726,19 +801,17 @@ def build_message(now: datetime | None = None) -> str:
         len(sections["КОНФЕРЕНЦИИ И IT"]), len(sections["ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"]),
     )
 
-    today = now.strftime("%d.%m.%Y")
-    blocks = [
-        f"🏙 <b>АФИША АСТАНЫ</b> · {today}",
-        weather_block,
-    ]
+    is_weekend = now.weekday() in (4, 5)
+    header = "🏙 <b>АФИША АСТАНЫ · ГИД НА ВЫХОДНЫЕ</b>" if is_weekend else "🏙 <b>АФИША АСТАНЫ</b>"
+    day_str = f"{now.strftime('%d.%m.%Y')} ({RU_WEEKDAYS[now.weekday()]})"
+    lines = [header, f"<i>📅 {day_str}</i>", ""]
+    lines += weather_lines + [""]
     for title in ("ТЕАТР", "КИНО", "КОНФЕРЕНЦИИ И IT", "ВЫСТАВКИ И ДРУГИЕ СОБЫТИЯ"):
-        blocks.append(block(title, sections[title], maximum=3))
-
-    footer = ["<i>Время, площадку и наличие билетов уточняйте по ссылке перед выходом.</i>"]
+        lines += block(title, sections[title], maximum=section_limit(title, now))
+    lines.append("<i>Время, площадку и наличие билетов уточняйте по ссылке перед выходом.</i>")
     if errors:
-        footer.append(f"<i>Временно недоступны: {esc(', '.join(errors))}.</i>")
-    blocks.append("\n".join(footer))
-    return "\n\n".join(blocks).strip()
+        lines.append("<i>Временно недоступны источники: " + esc(", ".join(errors)) + ".</i>")
+    return "\n".join(lines).strip()
 
 
 if __name__ == "__main__":

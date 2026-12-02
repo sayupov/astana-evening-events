@@ -159,25 +159,39 @@ class CityEventsParserTests(unittest.TestCase):
             self.assertLessEqual(len(part), 1000)
             self.assertEqual(part.count("<b>"), part.count("</b>"))
 
+    def test_aqi_label_and_weekend_section_limits(self) -> None:
+        self.assertEqual(ce.aqi_label(15), "отличное")
+        self.assertEqual(ce.aqi_label(46), "умеренное")
+        self.assertEqual(ce.aqi_label(95), "плохое")
+        wed = datetime(2026, 12, 2, 10, 0, tzinfo=ce.TZ)
+        thu = datetime(2026, 12, 3, 10, 0, tzinfo=ce.TZ)
+        fri = datetime(2026, 12, 4, 10, 0, tzinfo=ce.TZ)
+        self.assertEqual(ce.section_limit("КИНО", wed), 2)
+        self.assertEqual(ce.section_limit("КИНО", thu), 3)
+        self.assertEqual(ce.section_limit("ТЕАТР", fri), 4)
+
     def test_weather_tip_adapts_to_frost_rain_and_comfort(self) -> None:
         self.assertIn("Морозный", ce.weather_tip(-18, 12, 10))
         self.assertIn("зонт", ce.weather_tip(8, 10, 75))
         self.assertIn("прогулка", ce.weather_tip(18, 10, 5))
 
-    def test_block_renders_clickable_escaped_html(self) -> None:
-        rendered = ce.block(
-            "ТЕАТР",
-            [{
-                "title": "Ромео & Джульетта <Премьера>",
-                "when": "сегодня, 19:00",
-                "place": "Astana Opera",
-                "about": "Балет · 12+",
-                "url": "https://teatr.kz/show?a=1&b=2",
-            }],
+    def test_block_renders_clickable_escaped_html_and_expandable_quote(self) -> None:
+        rendered = "\n".join(
+            ce.block(
+                "ТЕАТР",
+                [{
+                    "title": "Ромео & Джульетта <Премьера>",
+                    "when": "сегодня, 19:00",
+                    "place": "Astana Opera",
+                    "about": "Очень подробное описание постановки на сцене Большого зала " * 3,
+                    "url": "https://teatr.kz/show?a=1&b=2",
+                }],
+            )
         )
-        self.assertIn("🎭 <b>ТЕАТР</b>", rendered)
+        self.assertIn("<b>🎭 ТЕАТР</b>", rendered)
         self.assertIn("Ромео &amp; Джульетта &lt;Премьера&gt;", rendered)
         self.assertIn('href="https://teatr.kz/show?a=1&amp;b=2"', rendered)
+        self.assertIn("<blockquote expandable>", rendered)
 
 
 if __name__ == "__main__":
